@@ -1,3 +1,4 @@
+
 import io
 import html
 import difflib
@@ -17,16 +18,13 @@ st.set_page_config(
 # ============================================================
 
 def normalize_text(value):
-    """Normalize text for safer indicator/Woreda matching."""
     if pd.isna(value):
         return ""
     text = str(value).replace("\xa0", " ").strip().lower()
-    text = " ".join(text.split())
-    return text
+    return " ".join(text.split())
 
 
 def clean_number(value):
-    """Convert numbers such as '3,154' or ' 3,154 ' to numeric."""
     if pd.isna(value):
         return np.nan
     if isinstance(value, str):
@@ -66,91 +64,283 @@ def priority_recommendation(level):
     return recommendations.get(level, "Review data.")
 
 
+def read_excel_upload(data, filename, **kwargs):
+    """Read genuine .xls and .xlsx files using the correct engine."""
+    filename = str(filename).lower()
+
+    if filename.endswith(".xls") and not filename.endswith(".xlsx"):
+        engine = "xlrd"
+    else:
+        engine = "openpyxl"
+
+    return pd.read_excel(
+        io.BytesIO(data),
+        engine=engine,
+        **kwargs,
+    )
+
+
+# ============================================================
+# PERFORMANCE FILE READER — VERSION 0.8.1 FIX
+# ============================================================
+
+def _read_html_performance_table(data):
+    """Read the largest HTML table from a DHIS2 export, regardless of extension."""
+    try:
+        html_text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        try:
+            html_text = data.decode("cp1252")
+        except UnicodeDecodeError:
+            html_text = data.decode("latin-1")
+
+    tables = pd.read_html(io.StringIO(html_text))
+
+    if not tables:
+        raise ValueError("No readable HTML table was found in the uploaded file.")
+
+    # Prefer the largest table to avoid small metadata tables.
+    table = max(
+        tables,
+        key=lambda item: item.shape[0] * item.shape[1],
+    )
+
+    # Flatten multi-level HTML table headers.
+    if isinstance(table.columns, pd.MultiIndex):
+        flattened = []
+
+        for column in table.columns:
+            parts = [
+                str(part).strip()
+                for part in column
+                if pd.notna(part)
+                and str(part).strip()
+                and not str(part).lower().startswith("unnamed")
+            ]
+            flattened.append(parts[-1] if parts else "")
+
+        table.columns = flattened
+    else:
+        table.columns = [
+            str(column).strip()
+            for column in table.columns
+        ]
+
+    return table
+
+
 def read_performance_file(uploaded_file):
-    """Read the existing v0.6-style performance matrix."""
+    """
+    Read CSV, genuine Excel files, and DHIS2 HTML tables saved as .xls.
+
+    Some DHIS2 exports use an .xls extension even though their contents
+    are HTML. Detect the actual content first; if Excel parsing fails,
+    make a second attempt to read the file as an HTML table.
+    """
     if uploaded_file is None:
         return None
 
-    name = uploaded_file.name.lower()
+    name = str(uploaded_file.name).lower()
     data = uploaded_file.getvalue()
 
     try:
+        # FORMAT 1: CSV
         if name.endswith(".csv"):
             df = pd.read_csv(io.BytesIO(data))
+
         else:
-            # Existing v0.6 format: first row is blank/title and row 2 has headers.
-            df = pd.read_excel(io.BytesIO(data), header=1)
-    except Exception as e:
-        st.error(f"Could not read the performance file: {e}")
+            # Detect HTML signatures in the first 250 KB. Do not depend
+            # on the file extension or on HTML being the first byte.
+            sample = data[:250000].lstrip(b"\xef\xbb\xbf \t\r\n").lower()
+
+            html_markers = (
+                b"<html",
+                b"<!doctype",
+                b"<table",
+                b"<head",
+                b"<body",
+                b"<meta",
+                b"<style",
+            )
+
+            has_html_marker = any(
+                marker in sample for marker in html_markers
+            )
+            has_html_table_rows = (
+                b"<tr" in sample
+                and (b"<td" in sample or b"<th" in sample)
+            )
+
+            is_html = has_html_marker or has_html_table_rows
+
+            if is_html:
+                df = _read_html_performance_table(data)
+
+            elif name.endswith((".xls", ".xlsx")):
+                # First try a genuine Excel workbook.
+                try:
+                    df = read_excel_upload(
+                        data,
+                        name,
+                        header=1,
+                    )
+                except Exception as excel_error:
+                    # DHIS2 may provide HTML content with an unusual
+                    # preamble that the initial signature check misses.
+                    try:
+                        df = _read_html_performance_table(data)
+                    except Exception as html_error:
+                        raise ValueError(
+                            "The file could not be read as an Excel workbook "
+                            f"({excel_error}) or as a DHIS2 HTML table "
+                            f"({html_error})."
+                        ) from excel_error
+
+            else:
+                raise ValueError(
+                    "Unsupported file format. Upload CSV, XLS, or XLSX."
+                )
+
+    except ImportError as e:
+        st.error(
+            "A required file-reading package is missing. "
+            "For HTML DHIS2 exports, run in PowerShell: "
+            "python -m pip install lxml. "
+            "For genuine .xls files, run: "
+            "python -m pip install xlrd. "
+            f"Details: {e}"
+        )
         return None
 
-    df.columns = [str(c).strip() for c in df.columns]
-    df = df.loc[:, ~df.columns.astype(str).str.startswith("Unnamed")]
-    if "Activity" not in df.columns and len(df.columns) > 0:
-        # Try to identify the indicator/activity column.
-        first_col = df.columns[0]
-        df = df.rename(columns={first_col: "Activity"})
+    except Exception as e:
+        st.error(
+            f"Could not read the performance file: {e}. "
+            "Confirm that the file is a valid CSV, Excel workbook, "
+            "or DHIS2 HTML export."
+        )
+        return None
+
+    # CLEAN COLUMN HEADERS
+    df.columns = [
+        str(column).replace("\xa0", " ").strip()
+        for column in df.columns
+    ]
+
+    # Remove empty and Unnamed columns.
+    df = df.loc[:, [column != "" for column in df.columns]]
+    df = df.loc[
+        :,
+        ~df.columns.astype(str).str.startswith("Unnamed")
+    ]
+
+    # IDENTIFY ACTIVITY / INDICATOR COLUMN
+    if "Activity" not in df.columns:
+        possible = [
+            column for column in df.columns
+            if normalize_text(column) in {
+                "activity",
+                "indicator",
+                "data element",
+            }
+        ]
+
+        if possible:
+            df = df.rename(columns={possible[0]: "Activity"})
+
+        else:
+            non_admin = [
+                column for column in df.columns
+                if normalize_text(column) not in {
+                    "s.no",
+                    "s.no.",
+                    "serial no",
+                    "no",
+                }
+            ]
+
+            if non_admin:
+                df = df.rename(
+                    columns={non_admin[0]: "Activity"}
+                )
 
     if "Activity" not in df.columns:
-        st.error("The performance file must contain an 'Activity' column.")
+        st.error(
+            "The performance file must contain an Activity "
+            "or Indicator column."
+        )
         return None
 
-    df["Activity"] = df["Activity"].astype(str).str.strip()
+    # REMOVE ADMINISTRATIVE / AGGREGATE COLUMNS
+    remove_cols = [
+        column for column in df.columns
+        if normalize_text(column) in {
+            "s.no",
+            "s.no.",
+            "serial no",
+            "no",
+            "total",
+        }
+    ]
+
+    df = df.drop(
+        columns=remove_cols,
+        errors="ignore",
+    )
+
+    # CLEAN ACTIVITY NAMES
+    df["Activity"] = (
+        df["Activity"]
+        .fillna("")
+        .astype(str)
+        .str.strip()
+    )
+
     df = df[
-        (df["Activity"].notna())
-        & (df["Activity"].astype(str).str.strip() != "")
-        & (df["Activity"].astype(str).str.lower() != "nan")
+        (df["Activity"] != "")
+        & (df["Activity"].str.lower() != "nan")
     ].copy()
 
-    for col in df.columns[1:]:
-        df[col] = pd.to_numeric(
-            df[col].astype(str).str.replace(",", "", regex=False),
+    # CONVERT LOCATION COLUMNS TO NUMERIC
+    for column in df.columns:
+        if column == "Activity":
+            continue
+
+        df[column] = pd.to_numeric(
+            df[column]
+            .astype(str)
+            .str.replace(",", "", regex=False)
+            .str.strip(),
             errors="coerce",
         )
 
-    # Remove columns that contain no usable numeric values.
-    keep_cols = ["Activity"]
-    for col in df.columns[1:]:
-        if df[col].notna().any():
-            keep_cols.append(col)
-    df = df[keep_cols].copy()
+    # Drop columns with no numeric observations.
+    keep_columns = ["Activity"] + [
+        column for column in df.columns
+        if column != "Activity" and df[column].notna().any()
+    ]
+
+    df = df[keep_columns].copy()
+
+    if len(df.columns) < 2:
+        st.error(
+            "No numeric Woreda / facility performance columns were detected."
+        )
+        return None
 
     return df
 
 
-def find_plan_header(raw):
-    """
-    Locate the plan header row containing Woreda names.
-    The uploaded plan currently has Woreda names on row 0.
-    """
-    preferred = [
-        "Atoti Ulo",
-        "Halaba Kulito TA",
-        "Wera Dijo",
-        "Wera",
-    ]
-
-    for r in range(min(10, len(raw))):
-        row_values = [normalize_text(x) for x in raw.iloc[r].tolist()]
-        matches = sum(
-            1 for name in preferred
-            if normalize_text(name) in row_values
-        )
-        if matches >= 2:
-            return r
-
-    return 0
-
+# ============================================================
+# PLAN FILE READER
+# ============================================================
 
 def read_plan_file(uploaded_file):
     """
     Read the Halaba HIV/STI/Hepatitis plan workbook.
 
-    Supports the current clean format:
-        index | Indicator | Atoti Ulo - Yearly | Atoti Ulo - Monthly |
-        ... | Halaba Zone - Yearly
-
-    It also retains compatibility with the older Baseline/Target layout.
+    Supports:
+    1. Current clean plan format.
+    2. Older Baseline/Target layout.
     """
     if uploaded_file is None:
         return None, None
@@ -160,28 +350,48 @@ def read_plan_file(uploaded_file):
 
     try:
         if name.endswith(".csv"):
-            raw = pd.read_csv(io.BytesIO(data), header=None)
+            raw = pd.read_csv(
+                io.BytesIO(data),
+                header=None,
+            )
         else:
-            raw = pd.read_excel(io.BytesIO(data), header=None)
+            raw = read_excel_upload(
+                data,
+                name,
+                header=None,
+            )
+
     except Exception as e:
-        st.error(f"Could not read the plan file: {e}")
+        st.error(
+            f"Could not read the plan file: {e}. "
+            "For .xls files, confirm xlrd is installed; "
+            "for .xlsx files, confirm openpyxl is installed."
+        )
         return None, None
 
     raw = raw.dropna(axis=1, how="all")
+
     if raw.empty:
         st.error("The plan file appears to be empty.")
         return None, None
 
     # --------------------------------------------------------
-    # FORMAT 1: current clean plan format
-    # Header contains "Indicator" and columns such as
-    # "Atoti Ulo - Monthly".
+    # FORMAT 1: CURRENT CLEAN PLAN FORMAT
     # --------------------------------------------------------
     clean_header_row = None
+
     for r in range(min(10, len(raw))):
-        values = [normalize_text(x) for x in raw.iloc[r].tolist()]
-        if "indicator" in values and any(
-            "monthly" in x and "atoti ulo" in x for x in values
+        values = [
+            normalize_text(x)
+            for x in raw.iloc[r].tolist()
+        ]
+
+        if (
+            "indicator" in values
+            and any(
+                "monthly" in x and "atoti ulo" in x
+                for x in values
+            )
         ):
             clean_header_row = r
             break
@@ -196,16 +406,18 @@ def read_plan_file(uploaded_file):
         data_df.columns = headers
         data_df = data_df.dropna(how="all")
 
-        # Find the indicator column robustly.
         indicator_col = next(
-            (c for c in data_df.columns if normalize_text(c) == "indicator"),
+            (
+                c for c in data_df.columns
+                if normalize_text(c) == "indicator"
+            ),
             None,
         )
+
         if indicator_col is None:
             st.error("The plan file has no Indicator column.")
             return None, None
 
-        # Woreda aliases used in the plan workbook.
         woreda_specs = {
             "Atoti Ulo": "atoti ulo",
             "Halaba Kulito TA": "halaba kulito ta",
@@ -214,21 +426,19 @@ def read_plan_file(uploaded_file):
         }
 
         records = []
-        extra_by_indicator = {}
 
         for _, row in data_df.iterrows():
             indicator = row[indicator_col]
+
             if pd.isna(indicator) or str(indicator).strip() == "":
                 continue
 
             indicator = str(indicator).strip()
 
-            # Ignore accidental repeated header rows.
             if normalize_text(indicator) == "indicator":
                 continue
 
             extra = {
-                "Indicator": indicator,
                 "Zone Plan": np.nan,
                 "Monthly Plan": np.nan,
                 "Q1 Plan": np.nan,
@@ -243,25 +453,25 @@ def read_plan_file(uploaded_file):
                 if "halaba zone" in ncol and "yearly" in ncol:
                     extra["Zone Plan"] = clean_number(row[col])
 
-                if ncol.endswith("- monthly") or (
-                    "monthly" in ncol and "target" in ncol
-                ):
-                    # This is the zone-independent monthly column only if
-                    # it is not a Woreda-specific monthly column.
-                    if not any(
+                if (
+                    "monthly" in ncol
+                    and not any(
                         normalize_text(w) in ncol
                         for w in woreda_specs
-                    ):
-                        extra["Monthly Plan"] = clean_number(row[col])
+                    )
+                ):
+                    extra["Monthly Plan"] = clean_number(row[col])
 
                 for q in ["q1", "q2", "q3", "q4"]:
-                    if ncol.endswith(f"- {q}") and not any(
-                        normalize_text(w) in ncol
-                        for w in woreda_specs
+                    if (
+                        ncol.endswith(f"- {q}")
+                        and not any(
+                            normalize_text(w) in ncol
+                            for w in woreda_specs
+                        )
                     ):
                         extra[f"{q.upper()} Plan"] = clean_number(row[col])
 
-            # Extract each Woreda's yearly and monthly target.
             for display_woreda, base in woreda_specs.items():
                 yearly_col = None
                 monthly_col = None
@@ -269,7 +479,9 @@ def read_plan_file(uploaded_file):
 
                 for col in data_df.columns:
                     ncol = normalize_text(col)
-                    if base in ncol:
+                    woreda_label = ncol.split(" - ")[0].strip()
+
+                    if woreda_label == base:
                         if "yearly" in ncol:
                             yearly_col = col
                         elif "monthly" in ncol:
@@ -286,26 +498,54 @@ def read_plan_file(uploaded_file):
                 records.append({
                     "Indicator": indicator,
                     "Woreda": display_woreda,
-                    "Plan": clean_number(row[yearly_col]) if yearly_col else np.nan,
-                    "Annual Plan": clean_number(row[yearly_col]) if yearly_col else np.nan,
-                    "Monthly Plan": clean_number(row[monthly_col]) if monthly_col else np.nan,
-                    "Q1 Plan": clean_number(row[q_cols["Q1"]]) if "Q1" in q_cols else np.nan,
-                    "Q2 Plan": clean_number(row[q_cols["Q2"]]) if "Q2" in q_cols else np.nan,
-                    "Q3 Plan": clean_number(row[q_cols["Q3"]]) if "Q3" in q_cols else np.nan,
-                    "Q4 Plan": clean_number(row[q_cols["Q4"]]) if "Q4" in q_cols else np.nan,
+                    "Plan": (
+                        clean_number(row[yearly_col])
+                        if yearly_col else np.nan
+                    ),
+                    "Annual Plan": (
+                        clean_number(row[yearly_col])
+                        if yearly_col else np.nan
+                    ),
+                    "Monthly Plan": (
+                        clean_number(row[monthly_col])
+                        if monthly_col else np.nan
+                    ),
+                    "Q1 Plan": (
+                        clean_number(row[q_cols["Q1"]])
+                        if "Q1" in q_cols else np.nan
+                    ),
+                    "Q2 Plan": (
+                        clean_number(row[q_cols["Q2"]])
+                        if "Q2" in q_cols else np.nan
+                    ),
+                    "Q3 Plan": (
+                        clean_number(row[q_cols["Q3"]])
+                        if "Q3" in q_cols else np.nan
+                    ),
+                    "Q4 Plan": (
+                        clean_number(row[q_cols["Q4"]])
+                        if "Q4" in q_cols else np.nan
+                    ),
                     "Zone Plan": extra["Zone Plan"],
                 })
 
         plan_long = pd.DataFrame(records)
 
         if plan_long.empty:
-            st.error("No usable indicator/Woreda plan records were found.")
+            st.error(
+                "No usable indicator/Woreda plan records were found."
+            )
             return None, None
 
-        # Make sure numeric fields are actually numeric.
         for col in [
-            "Plan", "Annual Plan", "Monthly Plan",
-            "Q1 Plan", "Q2 Plan", "Q3 Plan", "Q4 Plan", "Zone Plan"
+            "Plan",
+            "Annual Plan",
+            "Monthly Plan",
+            "Q1 Plan",
+            "Q2 Plan",
+            "Q3 Plan",
+            "Q4 Plan",
+            "Zone Plan",
         ]:
             if col in plan_long.columns:
                 plan_long[col] = plan_long[col].apply(clean_number)
@@ -313,7 +553,7 @@ def read_plan_file(uploaded_file):
         return plan_long, raw
 
     # --------------------------------------------------------
-    # FORMAT 2: older Baseline/Target layout
+    # FORMAT 2: OLDER BASELINE / TARGET LAYOUT
     # --------------------------------------------------------
     preferred = [
         "Atoti Ulo",
@@ -323,12 +563,18 @@ def read_plan_file(uploaded_file):
     ]
 
     header_row = 0
+
     for r in range(min(10, len(raw))):
-        row_values = [normalize_text(x) for x in raw.iloc[r].tolist()]
+        row_values = [
+            normalize_text(x)
+            for x in raw.iloc[r].tolist()
+        ]
+
         matches = sum(
             1 for name in preferred
             if normalize_text(name) in row_values
         )
+
         if matches >= 2:
             header_row = r
             break
@@ -339,8 +585,10 @@ def read_plan_file(uploaded_file):
 
     for idx, value in enumerate(header_values):
         n = normalize_text(value)
+
         if n == "halaba zone":
             zone_col = idx
+
         elif n in {
             "atoti ulo",
             "halaba kulito ta",
@@ -352,6 +600,7 @@ def read_plan_file(uploaded_file):
     if len(woreda_cols) < 2 and raw.shape[1] >= 8:
         for idx in range(4, 8):
             value = raw.iloc[header_row, idx]
+
             if pd.notna(value):
                 woreda_cols[str(value).strip()] = idx
 
@@ -365,7 +614,10 @@ def read_plan_file(uploaded_file):
 
     for r in range(len(raw) - 1):
         indicator_number = clean_number(raw.iloc[r, 0])
-        indicator_name = raw.iloc[r, 1] if raw.shape[1] > 1 else np.nan
+        indicator_name = (
+            raw.iloc[r, 1] if raw.shape[1] > 1 else np.nan
+        )
+
         next_label = normalize_text(
             raw.iloc[r + 1, 2] if raw.shape[1] > 2 else ""
         )
@@ -383,7 +635,9 @@ def read_plan_file(uploaded_file):
                     "Indicator Number": int(indicator_number),
                     "Indicator": indicator_name,
                     "Woreda": woreda,
-                    "Plan": clean_number(raw.iloc[target_row, col_idx]),
+                    "Plan": clean_number(
+                        raw.iloc[target_row, col_idx]
+                    ),
                 })
 
     if not records:
@@ -397,15 +651,21 @@ def read_plan_file(uploaded_file):
 
     for idx, value in enumerate(header_values):
         n = normalize_text(value)
+
         if n == "monthly target":
             monthly_col = idx
+
         elif n in {"q1", "q2", "q3", "q4"}:
             quarter_cols[n.upper()] = idx
 
     extra = []
+
     for r in range(len(raw) - 1):
         indicator_number = clean_number(raw.iloc[r, 0])
-        indicator_name = raw.iloc[r, 1] if raw.shape[1] > 1 else np.nan
+        indicator_name = (
+            raw.iloc[r, 1] if raw.shape[1] > 1 else np.nan
+        )
+
         next_label = normalize_text(
             raw.iloc[r + 1, 2] if raw.shape[1] > 2 else ""
         )
@@ -416,6 +676,7 @@ def read_plan_file(uploaded_file):
             and next_label == "target"
         ):
             target_row = r + 1
+
             extra.append({
                 "Indicator": str(indicator_name).strip(),
                 "Annual Plan": np.nan,
@@ -446,19 +707,22 @@ def read_plan_file(uploaded_file):
             })
 
     extra_df = pd.DataFrame(extra)
+
     if not extra_df.empty:
         plan_long = plan_long.merge(
-            extra_df, on="Indicator", how="left"
+            extra_df,
+            on="Indicator",
+            how="left",
         )
 
     return plan_long, raw
 
+
+# ============================================================
+# INDICATOR MATCHING
+# ============================================================
+
 def match_indicators(plan_indicators, actual_indicators):
-    """
-    Match actual indicator names to plan indicators.
-    Exact normalized matching is preferred.
-    Fuzzy matching is used only when similarity is high.
-    """
     plan_lookup = {
         normalize_text(x): x
         for x in plan_indicators
@@ -472,17 +736,14 @@ def match_indicators(plan_indicators, actual_indicators):
         actual_norm = normalize_text(actual)
 
         if actual_norm in plan_lookup:
-            matches.append(
-                {
-                    "Actual Indicator": actual,
-                    "Plan Indicator": plan_lookup[actual_norm],
-                    "Match Type": "Exact",
-                    "Similarity": 100.0,
-                }
-            )
+            matches.append({
+                "Actual Indicator": actual,
+                "Plan Indicator": plan_lookup[actual_norm],
+                "Match Type": "Exact",
+                "Similarity": 100.0,
+            })
             continue
 
-        # First try containment.
         contained = [
             p for p in plan_norms
             if actual_norm in p or p in actual_norm
@@ -490,14 +751,13 @@ def match_indicators(plan_indicators, actual_indicators):
 
         if len(contained) == 1:
             p = contained[0]
-            matches.append(
-                {
-                    "Actual Indicator": actual,
-                    "Plan Indicator": plan_lookup[p],
-                    "Match Type": "Name similarity",
-                    "Similarity": 95.0,
-                }
-            )
+
+            matches.append({
+                "Actual Indicator": actual,
+                "Plan Indicator": plan_lookup[p],
+                "Match Type": "Name similarity",
+                "Similarity": 95.0,
+            })
             continue
 
         candidates = difflib.get_close_matches(
@@ -509,69 +769,83 @@ def match_indicators(plan_indicators, actual_indicators):
 
         if candidates:
             p = candidates[0]
+
             ratio = difflib.SequenceMatcher(
-                None, actual_norm, p
+                None,
+                actual_norm,
+                p,
             ).ratio() * 100
 
-            matches.append(
-                {
-                    "Actual Indicator": actual,
-                    "Plan Indicator": plan_lookup[p],
-                    "Match Type": "Fuzzy",
-                    "Similarity": round(ratio, 1),
-                }
-            )
+            matches.append({
+                "Actual Indicator": actual,
+                "Plan Indicator": plan_lookup[p],
+                "Match Type": "Fuzzy",
+                "Similarity": round(ratio, 1),
+            })
+
         else:
-            matches.append(
-                {
-                    "Actual Indicator": actual,
-                    "Plan Indicator": None,
-                    "Match Type": "Unmatched",
-                    "Similarity": 0.0,
-                }
-            )
+            matches.append({
+                "Actual Indicator": actual,
+                "Plan Indicator": None,
+                "Match Type": "Unmatched",
+                "Similarity": 0.0,
+            })
 
     return pd.DataFrame(matches)
 
 
+# ============================================================
+# WOREDA NAME NORMALIZATION
+# ============================================================
+
 def normalize_woreda_name(value):
-    """Create a flexible key so plan and performance Woreda labels can match."""
     if pd.isna(value):
         return ""
+
     x = normalize_text(value)
-    # Common reporting suffixes used in plan/performance files.
+
     for token in [
         "town administration",
         "woreda",
         "district",
     ]:
         x = x.replace(token, " ")
+
     x = " ".join(x.split())
-    # Treat TA and Town as naming variants when they are used only as a
-    # geographic suffix in one of the two files.
     x = x.replace(" ta", " ")
     x = x.replace(" town", " ")
+
     return " ".join(x.split())
 
 
-def build_plan_actual(performance_df, plan_long, months_covered=1):
-    """Merge performance with a period-adjusted plan using Indicator + Woreda.
+# ============================================================
+# PLAN VS ACTUAL ENGINE
+# ============================================================
 
-    The main Plan value is the monthly target multiplied by the selected
-    number of months. The official annual Woreda target is retained as a
-    reference column and is not used for shorter reporting periods.
+def build_plan_actual(
+    performance_df,
+    plan_long,
+    months_covered=1,
+):
+    """
+    Merge performance with a period-adjusted plan.
+
+    Expected period plan = Monthly Plan × selected months.
+    Annual Woreda plan is retained as a reference.
     """
     actual_long = performance_df.melt(
         id_vars=["Activity"],
         var_name="Woreda",
         value_name="Actual",
-    ).rename(columns={"Activity": "Actual Indicator"})
-
-    actual_long["Actual"] = pd.to_numeric(
-        actual_long["Actual"], errors="coerce"
+    ).rename(
+        columns={"Activity": "Actual Indicator"}
     )
 
-    # Match indicators.
+    actual_long["Actual"] = pd.to_numeric(
+        actual_long["Actual"],
+        errors="coerce",
+    )
+
     mapping = match_indicators(
         plan_long["Indicator"].dropna().unique().tolist(),
         actual_long["Actual Indicator"].dropna().unique().tolist(),
@@ -583,10 +857,15 @@ def build_plan_actual(performance_df, plan_long, months_covered=1):
         how="left",
     )
 
-    # Normalize Woreda names for safer matching.
     plan_long = plan_long.copy()
-    actual_long["Woreda Key"] = actual_long["Woreda"].map(normalize_woreda_name)
-    plan_long["Woreda Key"] = plan_long["Woreda"].map(normalize_woreda_name)
+
+    actual_long["Woreda Key"] = (
+        actual_long["Woreda"].map(normalize_woreda_name)
+    )
+
+    plan_long["Woreda Key"] = (
+        plan_long["Woreda"].map(normalize_woreda_name)
+    )
 
     merged = actual_long.merge(
         plan_long,
@@ -596,31 +875,41 @@ def build_plan_actual(performance_df, plan_long, months_covered=1):
         suffixes=("", "_plan"),
     )
 
-    # Preserve the official annual target and calculate the target for the
-    # selected reporting period from the monthly target.
     merged["Annual Plan"] = pd.to_numeric(
-        merged.get("Plan", np.nan), errors="coerce"
+        merged.get("Plan", np.nan),
+        errors="coerce",
     )
-    merged["Monthly Plan"] = pd.to_numeric(
-        merged.get("Monthly Plan", np.nan), errors="coerce"
-    )
-    merged["Months Covered"] = int(months_covered)
-    merged["Period Plan"] = merged["Monthly Plan"] * int(months_covered)
 
-    # If a monthly target is unavailable, retain the annual target only for
-    # the 12-month period as a fallback.
+    merged["Monthly Plan"] = pd.to_numeric(
+        merged.get("Monthly Plan", np.nan),
+        errors="coerce",
+    )
+
+    merged["Months Covered"] = int(months_covered)
+
+    merged["Period Plan"] = (
+        merged["Monthly Plan"] * int(months_covered)
+    )
+
     annual_fallback = (
         (merged["Months Covered"] == 12)
         & merged["Period Plan"].isna()
         & merged["Annual Plan"].notna()
     )
-    merged.loc[annual_fallback, "Period Plan"] = merged.loc[annual_fallback, "Annual Plan"]
 
-    # All downstream Plan-vs-Actual calculations use the selected period plan.
+    merged.loc[
+        annual_fallback,
+        "Period Plan"
+    ] = merged.loc[
+        annual_fallback,
+        "Annual Plan"
+    ]
+
     merged["Plan"] = merged["Period Plan"]
 
-    # Gap is defined as Actual minus Expected Plan. Negative means below plan.
-    merged["Gap"] = merged["Actual"] - merged["Plan"]
+    merged["Gap"] = (
+        merged["Actual"] - merged["Plan"]
+    )
 
     merged["Achievement %"] = np.where(
         merged["Plan"] > 0,
@@ -635,25 +924,37 @@ def build_plan_actual(performance_df, plan_long, months_covered=1):
 
         if pd.isna(plan):
             return "No matching plan"
+
         if pd.isna(actual):
             return "No actual reported"
+
         if plan == 0 and actual == 0:
             return "Zero plan and zero actual"
+
         if plan == 0 and actual > 0:
             return "Actual reported against zero plan - validate"
+
         if actual == 0 and plan > 0:
             return "Critical - zero reported"
+
         if ach >= 100:
             return "Target met/exceeded"
+
         if ach >= 95:
             return "Excellent"
+
         if ach >= 80:
             return "Good"
+
         if ach >= 60:
             return "Moderate"
+
         return "Poor"
 
-    merged["Interpretation"] = merged.apply(interpret, axis=1)
+    merged["Interpretation"] = merged.apply(
+        interpret,
+        axis=1,
+    )
 
     def pa_priority(row):
         plan = row["Plan"]
@@ -662,30 +963,51 @@ def build_plan_actual(performance_df, plan_long, months_covered=1):
 
         if pd.isna(plan):
             return "Review"
+
         if pd.isna(actual):
             return "High"
+
         if plan > 0 and actual == 0:
             return "High"
+
         if pd.notna(ach) and ach < 60:
             return "High"
+
         if pd.notna(ach) and ach < 80:
             return "Medium"
+
         if pd.notna(ach) and ach < 95:
             return "Low"
+
         if plan == 0 and actual > 0:
             return "Review"
+
         return "No Immediate Priority"
 
-    merged["Priority"] = merged.apply(pa_priority, axis=1)
+    merged["Priority"] = merged.apply(
+        pa_priority,
+        axis=1,
+    )
 
     return merged, mapping
 
 
+# ============================================================
+# AGGREGATION FUNCTIONS
+# ============================================================
+
 def aggregate_plan_actual_by_indicator(pa_df):
-    """Aggregate Woreda-level plan and actual to indicator level."""
     work = pa_df.copy()
-    work["Plan"] = pd.to_numeric(work["Plan"], errors="coerce")
-    work["Actual"] = pd.to_numeric(work["Actual"], errors="coerce")
+
+    work["Plan"] = pd.to_numeric(
+        work["Plan"],
+        errors="coerce",
+    )
+
+    work["Actual"] = pd.to_numeric(
+        work["Actual"],
+        errors="coerce",
+    )
 
     result = (
         work.groupby("Plan Indicator", dropna=False)
@@ -693,10 +1015,13 @@ def aggregate_plan_actual_by_indicator(pa_df):
             Woredas=("Woreda", "nunique"),
             Plan=("Plan", "sum"),
             Actual=("Actual", "sum"),
-            Missing_Woredas=("Actual", lambda s: int(s.isna().sum())),
+            Missing_Woredas=(
+                "Actual",
+                lambda s: int(s.isna().sum()),
+            ),
             Zero_Woredas=(
                 "Actual",
-                lambda s: int((s.fillna(np.nan) == 0).sum()),
+                lambda s: int((s == 0).sum()),
             ),
         )
         .reset_index()
@@ -707,10 +1032,13 @@ def aggregate_plan_actual_by_indicator(pa_df):
         result["Actual"] / result["Plan"] * 100,
         np.nan,
     )
+
     result["Gap"] = result["Actual"] - result["Plan"]
+
     result["Performance"] = result["Achievement %"].apply(
         classify_performance
     )
+
     result["Priority"] = result["Achievement %"].apply(
         lambda x: (
             "High" if pd.notna(x) and x < 60
@@ -721,14 +1049,22 @@ def aggregate_plan_actual_by_indicator(pa_df):
             else "Review"
         )
     )
+
     return result
 
 
 def aggregate_plan_actual_by_woreda(pa_df):
-    """Aggregate Woreda-level plan and actual."""
     work = pa_df.copy()
-    work["Plan"] = pd.to_numeric(work["Plan"], errors="coerce")
-    work["Actual"] = pd.to_numeric(work["Actual"], errors="coerce")
+
+    work["Plan"] = pd.to_numeric(
+        work["Plan"],
+        errors="coerce",
+    )
+
+    work["Actual"] = pd.to_numeric(
+        work["Actual"],
+        errors="coerce",
+    )
 
     result = (
         work.groupby("Woreda", dropna=False)
@@ -736,10 +1072,13 @@ def aggregate_plan_actual_by_woreda(pa_df):
             Indicators=("Plan Indicator", "nunique"),
             Plan=("Plan", "sum"),
             Actual=("Actual", "sum"),
-            Missing_Indicators=("Actual", lambda s: int(s.isna().sum())),
+            Missing_Indicators=(
+                "Actual",
+                lambda s: int(s.isna().sum()),
+            ),
             Zero_Indicators=(
                 "Actual",
-                lambda s: int((s.fillna(np.nan) == 0).sum()),
+                lambda s: int((s == 0).sum()),
             ),
         )
         .reset_index()
@@ -750,10 +1089,13 @@ def aggregate_plan_actual_by_woreda(pa_df):
         result["Actual"] / result["Plan"] * 100,
         np.nan,
     )
+
     result["Gap"] = result["Actual"] - result["Plan"]
+
     result["Performance"] = result["Achievement %"].apply(
         classify_performance
     )
+
     result["Priority"] = result["Achievement %"].apply(
         lambda x: (
             "High" if pd.notna(x) and x < 60
@@ -764,15 +1106,15 @@ def aggregate_plan_actual_by_woreda(pa_df):
             else "Review"
         )
     )
+
     return result
 
 
 # ============================================================
-# SIDEBAR
+# SIDEBAR — DATA INPUT
 # ============================================================
 
 st.sidebar.title("🏥 Public Health Intelligence")
-
 st.sidebar.subheader("📂 Data Input")
 
 performance_file = st.sidebar.file_uploader(
@@ -788,9 +1130,12 @@ plan_file = st.sidebar.file_uploader(
 )
 
 months_covered = 1
+
 if plan_file is not None:
     st.sidebar.subheader("📅 Performance Period")
+
     month_options = list(range(1, 13))
+
     months_covered = st.sidebar.selectbox(
         "Number of months of actual data",
         options=month_options,
@@ -809,11 +1154,13 @@ if plan_file is not None:
             "annual target is also retained for reference."
         ),
     )
+
     st.sidebar.caption(
         f"Expected period plan = Monthly Target × {months_covered} month(s)"
     )
 
 st.sidebar.markdown("---")
+
 
 # ============================================================
 # LOAD PERFORMANCE DATA
@@ -823,13 +1170,15 @@ df = read_performance_file(performance_file)
 
 if df is None:
     st.title("🏥 Public Health Intelligence Platform")
+
     st.info(
-        "Upload your Performance / Actual Excel or CSV file from the "
-        "left sidebar to begin."
+        "Upload your Performance / Actual Excel or CSV file "
+        "from the left sidebar to begin."
     )
+
     st.markdown(
         """
-### Version 0.7
+### Version 0.8.1
 
 This version supports two operating modes:
 
@@ -852,7 +1201,9 @@ This version supports two operating modes:
 - Decision-support recommendations
         """
     )
+
     st.stop()
+
 
 # ============================================================
 # OPTIONAL PLAN
@@ -864,13 +1215,20 @@ plan_raw = None
 if plan_file is not None:
     plan_long, plan_raw = read_plan_file(plan_file)
 
+
 # ============================================================
-# SIDEBAR DATA SELECTION
+# SIDEBAR — DATA SELECTION
 # ============================================================
 
 st.sidebar.subheader("🔎 Data Selection")
 
-indicator_options = df["Activity"].dropna().astype(str).unique().tolist()
+indicator_options = (
+    df["Activity"]
+    .dropna()
+    .astype(str)
+    .unique()
+    .tolist()
+)
 
 if "selected_indicators_v06" not in st.session_state:
     st.session_state.selected_indicators_v06 = indicator_options.copy()
@@ -898,17 +1256,19 @@ selected_indicators = st.sidebar.multiselect(
 
 st.session_state.selected_indicators_v06 = selected_indicators
 
-# Highlight selected indicator names in the sidebar so long names remain easy to read.
+
+# ------------------------------------------------------------
+# SELECTED INDICATOR HIGHLIGHT
+# ------------------------------------------------------------
+
 st.sidebar.markdown(
     """
     <style>
-    /* Give the sidebar a little more horizontal space for long DHIS-2 names. */
     [data-testid="stSidebar"] {
         min-width: 360px;
         max-width: 420px;
     }
 
-    /* Make the selected-indicator area visually distinct. */
     .selected-indicator-box {
         background: rgba(49, 130, 206, 0.12);
         border-left: 4px solid #3182ce;
@@ -943,15 +1303,28 @@ if selected_indicators:
         '<div class="selected-indicator-box">',
         f'<div class="selected-indicator-title">🎯 Selected indicators ({len(selected_indicators)})</div>',
     ]
+
     for indicator in selected_indicators:
         safe_indicator = html.escape(str(indicator))
+
         selected_html.append(
             f'<div class="selected-indicator-name">✓ {safe_indicator}</div>'
         )
-    selected_html.append('</div>')
-    st.sidebar.markdown("".join(selected_html), unsafe_allow_html=True)
+
+    selected_html.append("</div>")
+
+    st.sidebar.markdown(
+        "".join(selected_html),
+        unsafe_allow_html=True,
+    )
+
 else:
     st.sidebar.info("No indicator selected.")
+
+
+# ------------------------------------------------------------
+# WOREDA SELECTION
+# ------------------------------------------------------------
 
 woreda_options = [
     c for c in df.columns
@@ -984,17 +1357,32 @@ selected_woredas = st.sidebar.multiselect(
 
 st.session_state.selected_woredas_v06 = selected_woredas
 
-# Apply selection.
+# Empty Woreda selection means all Woredas.
+analysis_woredas = (
+    selected_woredas
+    if selected_woredas
+    else woreda_options
+)
+
+
+# ============================================================
+# APPLY DATA SELECTION
+# ============================================================
+
 selected_df = df[
     df["Activity"].isin(selected_indicators)
-][["Activity"] + [
-    c for c in selected_woredas if c in df.columns
-]].copy()
+][
+    ["Activity"] + [
+        c for c in selected_woredas
+        if c in df.columns
+    ]
+].copy()
 
 if len(selected_woredas) == 0:
     selected_df = df[
         df["Activity"].isin(selected_indicators)
     ].copy()
+
 
 # ============================================================
 # PLAN-ACTUAL MERGE
@@ -1010,8 +1398,9 @@ if plan_long is not None and not selected_df.empty:
         months_covered=months_covered,
     )
 
+
 # ============================================================
-# TABS
+# CREATE TABS
 # ============================================================
 
 tabs = [
@@ -1029,6 +1418,7 @@ if plan_long is not None:
 
 tab_objects = st.tabs(tabs)
 
+
 # ============================================================
 # TAB 1: OVERVIEW
 # ============================================================
@@ -1037,18 +1427,28 @@ with tab_objects[0]:
     st.header("📊 Executive Overview")
 
     total_indicators = len(selected_df)
-    total_woredas = len(
-        [c for c in selected_df.columns if c != "Activity"]
-    )
+
+    total_woredas = len([
+        c for c in selected_df.columns
+        if c != "Activity"
+    ])
 
     numeric_values = selected_df.iloc[:, 1:].apply(
-        pd.to_numeric, errors="coerce"
+        pd.to_numeric,
+        errors="coerce",
     )
 
     total_cells = numeric_values.size
-    reported_cells = int(numeric_values.notna().sum().sum())
+
+    reported_cells = int(
+        numeric_values.notna().sum().sum()
+    )
+
     missing_cells = total_cells - reported_cells
-    zero_cells = int((numeric_values == 0).sum().sum())
+
+    zero_cells = int(
+        (numeric_values == 0).sum().sum()
+    )
 
     completeness = (
         reported_cells / total_cells * 100
@@ -1066,6 +1466,7 @@ with tab_objects[0]:
     c6.metric("Zero Values", f"{zero_cells:,}")
 
     st.subheader("Selected Data Preview")
+
     st.dataframe(
         selected_df,
         use_container_width=True,
@@ -1078,9 +1479,10 @@ with tab_objects[0]:
         )
     else:
         st.info(
-            "Performance-only mode is active. Uploading a Plan/Target file "
-            "will activate Plan-vs-Actual Intelligence."
+            "Performance-only mode is active. Uploading a Plan/Target "
+            "file will activate Plan-vs-Actual Intelligence."
         )
+
 
 # ============================================================
 # TAB 2: INDICATOR PERFORMANCE
@@ -1102,6 +1504,7 @@ with tab_objects[1]:
         reported = int(values.notna().sum())
         missing = total - reported
         zeros = int((values == 0).sum())
+
         reporting_pct = (
             reported / total * 100
             if total > 0
@@ -1109,37 +1512,54 @@ with tab_objects[1]:
         )
 
         performance = classify_performance(reporting_pct)
+
         score = (
             missing * 3
             + zeros
             + max(0, 100 - reporting_pct)
         )
+
         priority = priority_level(score)
 
-        rows.append(
-            {
-                "Indicator": row["Activity"],
-                "Reported Woredas": reported,
-                "Missing Woredas": missing,
-                "Zero Values": zeros,
-                "Reporting %": round(reporting_pct, 1),
-                "Performance": performance,
-                "Priority Score": round(score, 1),
-                "Priority": priority,
-                "Recommendation": priority_recommendation(priority),
-            }
-        )
+        rows.append({
+            "Indicator": row["Activity"],
+            "Reported Woredas": reported,
+            "Missing Woredas": missing,
+            "Zero Values": zeros,
+            "Reporting %": round(reporting_pct, 1),
+            "Performance": performance,
+            "Priority Score": round(score, 1),
+            "Priority": priority,
+            "Recommendation": priority_recommendation(priority),
+        })
 
-    indicator_rank = pd.DataFrame(rows).sort_values(
-        ["Priority Score", "Reporting %"],
-        ascending=[False, True],
+    indicator_rank = pd.DataFrame(
+        rows,
+        columns=[
+            "Indicator",
+            "Reported Woredas",
+            "Missing Woredas",
+            "Zero Values",
+            "Reporting %",
+            "Performance",
+            "Priority Score",
+            "Priority",
+            "Recommendation",
+        ],
     )
+
+    if not indicator_rank.empty:
+        indicator_rank = indicator_rank.sort_values(
+            ["Priority Score", "Reporting %"],
+            ascending=[False, True],
+        )
 
     st.dataframe(
         indicator_rank,
         use_container_width=True,
         height=500,
     )
+
 
 # ============================================================
 # TAB 3: WOREDA PERFORMANCE
@@ -1150,7 +1570,7 @@ with tab_objects[2]:
 
     rows = []
 
-    for woreda in selected_woredas:
+    for woreda in analysis_woredas:
         if woreda not in selected_df.columns:
             continue
 
@@ -1163,6 +1583,7 @@ with tab_objects[2]:
         reported = int(values.notna().sum())
         missing = total - reported
         zeros = int((values == 0).sum())
+
         completeness = (
             reported / total * 100
             if total > 0
@@ -1170,37 +1591,54 @@ with tab_objects[2]:
         )
 
         performance = classify_performance(completeness)
+
         score = (
             missing * 3
             + zeros
             + max(0, 100 - completeness)
         )
+
         priority = priority_level(score)
 
-        rows.append(
-            {
-                "Woreda": woreda,
-                "Reported Indicators": reported,
-                "Missing Indicators": missing,
-                "Zero Values": zeros,
-                "Completeness %": round(completeness, 1),
-                "Performance": performance,
-                "Priority Score": round(score, 1),
-                "Priority": priority,
-                "Recommendation": priority_recommendation(priority),
-            }
-        )
+        rows.append({
+            "Woreda": woreda,
+            "Reported Indicators": reported,
+            "Missing Indicators": missing,
+            "Zero Values": zeros,
+            "Completeness %": round(completeness, 1),
+            "Performance": performance,
+            "Priority Score": round(score, 1),
+            "Priority": priority,
+            "Recommendation": priority_recommendation(priority),
+        })
 
-    woreda_rank = pd.DataFrame(rows).sort_values(
-        ["Priority Score", "Completeness %"],
-        ascending=[False, True],
+    woreda_rank = pd.DataFrame(
+        rows,
+        columns=[
+            "Woreda",
+            "Reported Indicators",
+            "Missing Indicators",
+            "Zero Values",
+            "Completeness %",
+            "Performance",
+            "Priority Score",
+            "Priority",
+            "Recommendation",
+        ],
     )
+
+    if not woreda_rank.empty:
+        woreda_rank = woreda_rank.sort_values(
+            ["Priority Score", "Completeness %"],
+            ascending=[False, True],
+        )
 
     st.dataframe(
         woreda_rank,
         use_container_width=True,
         height=500,
     )
+
 
 # ============================================================
 # TAB 4: PRIORITY IDENTIFICATION
@@ -1215,46 +1653,51 @@ with tab_objects[3]:
         + max(0, 100 - completeness)
     )
 
-    overall_priority = priority_level(overall_priority_score)
+    overall_priority = priority_level(
+        overall_priority_score
+    )
 
     if completeness < 60:
         st.error(
             f"🔴 High concern: overall reporting completeness is "
             f"{completeness:.1f}%."
         )
+
     elif completeness < 80:
         st.warning(
             f"🟠 Moderate concern: reporting completeness is "
             f"{completeness:.1f}%."
         )
+
     else:
         st.success(
             f"🟢 Reporting completeness is {completeness:.1f}%."
         )
 
     c1, c2, c3 = st.columns(3)
+
     c1.metric("Overall Priority", overall_priority)
     c2.metric("Missing Values", f"{missing_cells:,}")
     c3.metric("Zero Values", f"{zero_cells:,}")
 
     st.subheader("Critical Missing Data")
+
     missing_table = []
 
     for _, row in selected_df.iterrows():
-        for woreda in selected_woredas:
+        for woreda in analysis_woredas:
             if woreda in selected_df.columns:
                 value = pd.to_numeric(
                     row[woreda],
                     errors="coerce",
                 )
+
                 if pd.isna(value):
-                    missing_table.append(
-                        {
-                            "Indicator": row["Activity"],
-                            "Woreda": woreda,
-                            "Issue": "Missing / not reported",
-                        }
-                    )
+                    missing_table.append({
+                        "Indicator": row["Activity"],
+                        "Woreda": woreda,
+                        "Issue": "Missing / not reported",
+                    })
 
     if missing_table:
         st.dataframe(
@@ -1262,11 +1705,15 @@ with tab_objects[3]:
             use_container_width=True,
             height=400,
         )
+
     else:
-        st.success("No missing values found in the selected data.")
+        st.success(
+            "No missing values found in the selected data."
+        )
+
 
 # ============================================================
-# TAB 5: INTELLIGENCE
+# TAB 5: PUBLIC-HEALTH INTELLIGENCE
 # ============================================================
 
 with tab_objects[4]:
@@ -1276,19 +1723,21 @@ with tab_objects[4]:
         worst_indicator = indicator_rank.iloc[0]
 
         st.subheader("Indicator-level finding")
+
         st.write(
-            f"**{worst_indicator['Indicator']}** has the highest priority "
-            f"score among the selected indicators, with "
+            f"**{worst_indicator['Indicator']}** has the highest "
+            f"priority score among the selected indicators, with "
             f"{worst_indicator['Reporting %']:.1f}% reporting."
         )
 
-    if "woreda_rank" in locals() and not woreda_rank.empty:
+    if not woreda_rank.empty:
         worst_woreda = woreda_rank.iloc[0]
 
         st.subheader("Woreda-level finding")
+
         st.write(
-            f"**{worst_woreda['Woreda']}** has the highest priority score "
-            f"among the selected Woredas, with "
+            f"**{worst_woreda['Woreda']}** has the highest "
+            f"priority score among the selected Woredas, with "
             f"{worst_woreda['Completeness %']:.1f}% completeness."
         )
 
@@ -1300,12 +1749,14 @@ with tab_objects[4]:
             "Management attention can focus more strongly on program "
             "performance and service-delivery results."
         )
+
     elif completeness >= 80:
         st.info(
             "Reporting completeness is generally good, but selected "
             "missing and zero values should be reviewed before drawing "
             "strong programmatic conclusions."
         )
+
     else:
         st.warning(
             "Data completeness requires management attention. "
@@ -1313,8 +1764,9 @@ with tab_objects[4]:
             "data-quality verification."
         )
 
+
 # ============================================================
-# TAB 6: RECOMMENDATIONS
+# TAB 6: DECISION-SUPPORT RECOMMENDATIONS
 # ============================================================
 
 with tab_objects[5]:
@@ -1322,7 +1774,7 @@ with tab_objects[5]:
 
     st.subheader("🏘️ Woreda-level recommendations")
 
-    if "woreda_rank" in locals() and not woreda_rank.empty:
+    if not woreda_rank.empty:
         for _, row in woreda_rank.head(10).iterrows():
             st.write(
                 f"**{row['Woreda']} — {row['Priority']}:** "
@@ -1339,11 +1791,13 @@ with tab_objects[5]:
             )
 
     st.subheader("👔 Executive action")
+
     st.write(
         "Use the priority list to focus supportive supervision, "
         "data-quality review, mentorship and performance-improvement "
         "actions on the Woredas and indicators with the largest gaps."
     )
+
 
 # ============================================================
 # TAB 7: VISUALIZATION
@@ -1352,10 +1806,12 @@ with tab_objects[5]:
 with tab_objects[6]:
     st.header("📈 Visualization")
 
-    if selected_df.shape[1] <= 1:
-        st.warning("Select at least one Woreda for visualization.")
-    elif selected_df.empty:
+    if selected_df.empty:
         st.warning("Select at least one indicator.")
+
+    elif selected_df.shape[1] <= 1:
+        st.warning("Select at least one Woreda for visualization.")
+
     else:
         st.subheader("🎯 Selected Indicators by Woreda")
 
@@ -1384,7 +1840,9 @@ with tab_objects[6]:
             errors="coerce",
         )
 
-        selected_long = selected_long.dropna(subset=["Value"])
+        selected_long = selected_long.dropna(
+            subset=["Value"]
+        )
 
         if selected_visualization.startswith("📊 Grouped"):
             fig = px.bar(
@@ -1395,7 +1853,11 @@ with tab_objects[6]:
                 barmode="group",
                 title="Selected Indicators by Woreda",
             )
-            st.plotly_chart(fig, use_container_width=True)
+
+            st.plotly_chart(
+                fig,
+                use_container_width=True,
+            )
 
         elif selected_visualization.startswith("📈 Line"):
             fig = px.line(
@@ -1406,7 +1868,11 @@ with tab_objects[6]:
                 markers=True,
                 title="Selected Indicators by Woreda",
             )
-            st.plotly_chart(fig, use_container_width=True)
+
+            st.plotly_chart(
+                fig,
+                use_container_width=True,
+            )
 
         elif selected_visualization.startswith("📚 Stacked"):
             fig = px.bar(
@@ -1417,11 +1883,18 @@ with tab_objects[6]:
                 barmode="stack",
                 title="Stacked Indicator Values by Woreda",
             )
-            st.plotly_chart(fig, use_container_width=True)
+
+            st.plotly_chart(
+                fig,
+                use_container_width=True,
+            )
 
         elif selected_visualization.startswith("🔥 Heatmap"):
             heat = selected_df.set_index("Activity")
-            heat = heat.apply(pd.to_numeric, errors="coerce")
+            heat = heat.apply(
+                pd.to_numeric,
+                errors="coerce",
+            )
 
             fig = px.imshow(
                 heat,
@@ -1433,7 +1906,11 @@ with tab_objects[6]:
                 },
                 title="Indicator vs Woreda Heatmap",
             )
-            st.plotly_chart(fig, use_container_width=True)
+
+            st.plotly_chart(
+                fig,
+                use_container_width=True,
+            )
 
         else:
             totals = (
@@ -1449,9 +1926,19 @@ with tab_objects[6]:
                 y="Value",
                 title="Total Reported Value by Indicator",
             )
-            fig.update_layout(xaxis_tickangle=-45)
-            st.plotly_chart(fig, use_container_width=True)
 
+            fig.update_layout(
+                xaxis_tickangle=-45
+            )
+
+            st.plotly_chart(
+                fig,
+                use_container_width=True,
+            )
+
+        # ----------------------------------------------------
+        # SECONDARY VISUALIZATION
+        # ----------------------------------------------------
         st.subheader("📌 Secondary Visualization")
 
         secondary_options = [
@@ -1468,57 +1955,85 @@ with tab_objects[6]:
         )
 
         if secondary.startswith("🏘️"):
-            fig = px.bar(
-                woreda_rank.sort_values("Completeness %"),
-                x="Completeness %",
-                y="Woreda",
-                orientation="h",
-                title="Woreda Completeness Ranking",
-            )
-            st.plotly_chart(fig, use_container_width=True)
+            if not woreda_rank.empty:
+                fig = px.bar(
+                    woreda_rank.sort_values("Completeness %"),
+                    x="Completeness %",
+                    y="Woreda",
+                    orientation="h",
+                    title="Woreda Completeness Ranking",
+                )
+
+                st.plotly_chart(
+                    fig,
+                    use_container_width=True,
+                )
 
         elif secondary.startswith("📋"):
-            fig = px.bar(
-                indicator_rank.sort_values("Reporting %"),
-                x="Reporting %",
-                y="Indicator",
-                orientation="h",
-                title="Indicator Completeness Ranking",
-            )
-            st.plotly_chart(fig, use_container_width=True)
+            if not indicator_rank.empty:
+                fig = px.bar(
+                    indicator_rank.sort_values("Reporting %"),
+                    x="Reporting %",
+                    y="Indicator",
+                    orientation="h",
+                    title="Indicator Completeness Ranking",
+                )
+
+                st.plotly_chart(
+                    fig,
+                    use_container_width=True,
+                )
 
         elif secondary.startswith("↔️"):
-            compare = woreda_rank[
-                ["Woreda", "Reported Indicators", "Missing Indicators"]
-            ].melt(
-                id_vars=["Woreda"],
-                var_name="Status",
-                value_name="Count",
-            )
+            if not woreda_rank.empty:
+                compare = woreda_rank[
+                    [
+                        "Woreda",
+                        "Reported Indicators",
+                        "Missing Indicators",
+                    ]
+                ].melt(
+                    id_vars=["Woreda"],
+                    var_name="Status",
+                    value_name="Count",
+                )
 
-            fig = px.bar(
-                compare,
-                x="Woreda",
-                y="Count",
-                color="Status",
-                barmode="group",
-                title="Reported vs Missing Indicators by Woreda",
-            )
-            st.plotly_chart(fig, use_container_width=True)
+                fig = px.bar(
+                    compare,
+                    x="Woreda",
+                    y="Count",
+                    color="Status",
+                    barmode="group",
+                    title="Reported vs Missing Indicators by Woreda",
+                )
+
+                st.plotly_chart(
+                    fig,
+                    use_container_width=True,
+                )
 
         else:
-            fig = px.scatter(
-                woreda_rank,
-                x="Completeness %",
-                y="Missing Indicators",
-                text="Woreda",
-                title="Woreda Completeness vs Missing Indicators",
-            )
-            fig.update_traces(textposition="top center")
-            st.plotly_chart(fig, use_container_width=True)
+            if not woreda_rank.empty:
+                fig = px.scatter(
+                    woreda_rank,
+                    x="Completeness %",
+                    y="Missing Indicators",
+                    text="Woreda",
+                    title="Woreda Completeness vs Missing Indicators",
+                )
+
+                fig.update_traces(
+                    textposition="top center"
+                )
+
+                st.plotly_chart(
+                    fig,
+                    use_container_width=True,
+                )
+
 
 # ============================================================
-# TAB 8: PLAN VS ACTUAL
+# TAB 8: PLAN VS ACTUAL INTELLIGENCE
 # ============================================================
 
 if plan_long is not None:
@@ -1536,8 +2051,8 @@ if plan_long is not None:
                 "The plan was uploaded, but no Plan-vs-Actual records "
                 "could be created from the current performance data."
             )
+
         else:
-            # Restrict the display to the selected Woredas/indicators.
             pa_selected = pa_df.copy()
 
             if selected_woredas:
@@ -1546,21 +2061,22 @@ if plan_long is not None:
                 ]
 
             if selected_indicators:
-                # selected actual indicators may differ slightly from plan names
                 pa_selected = pa_selected[
                     pa_selected["Actual Indicator"].isin(
                         selected_indicators
                     )
                 ]
 
-            valid = pa_selected[
+            planned = pa_selected[
                 pa_selected["Plan"].notna()
-                & pa_selected["Actual"].notna()
                 & (pa_selected["Plan"] > 0)
             ].copy()
 
-            total_plan = valid["Plan"].sum()
-            total_actual = valid["Actual"].sum()
+            total_plan = planned["Plan"].sum()
+
+            total_actual = (
+                planned["Actual"].fillna(0).sum()
+            )
 
             overall_achievement = (
                 total_actual / total_plan * 100
@@ -1569,11 +2085,13 @@ if plan_long is not None:
             )
 
             total_gap = total_actual - total_plan
+
             missing_actual = int(
                 pa_selected["Actual"].isna().sum()
             )
+
             zero_actual = int(
-                (pa_selected["Actual"].fillna(np.nan) == 0).sum()
+                (pa_selected["Actual"] == 0).sum()
             )
 
             c1, c2, c3, c4, c5 = st.columns(5)
@@ -1582,10 +2100,12 @@ if plan_long is not None:
                 "Total Plan",
                 f"{total_plan:,.0f}",
             )
+
             c2.metric(
                 "Total Actual",
                 f"{total_actual:,.0f}",
             )
+
             c3.metric(
                 "Achievement",
                 (
@@ -1594,16 +2114,20 @@ if plan_long is not None:
                     else "N/A"
                 ),
             )
+
             c4.metric(
                 "Gap",
                 f"{total_gap:,.0f}",
             )
+
             c5.metric(
                 "Missing Actual",
                 f"{missing_actual:,}",
             )
 
-            # Automatic interpretation.
+            # ------------------------------------------------
+            # AUTOMATIC INTERPRETATION
+            # ------------------------------------------------
             st.subheader("🧠 Automatic Interpretation")
 
             if pd.isna(overall_achievement):
@@ -1611,30 +2135,35 @@ if plan_long is not None:
                     "There is not enough matched Plan and Actual data "
                     "to calculate overall achievement."
                 )
+
             elif overall_achievement >= 100:
                 st.success(
                     f"Overall achievement is {overall_achievement:.1f}%. "
-                    "The selected program has met or exceeded the "
-                    "expected plan for the selected reporting period. Values substantially above "
-                    "100% should still be validated."
+                    "The selected program has met or exceeded the expected "
+                    "plan for the selected reporting period. Values "
+                    "substantially above 100% should still be validated."
                 )
+
             elif overall_achievement >= 95:
                 st.success(
                     f"Overall achievement is {overall_achievement:.1f}%, "
                     "indicating excellent progress against plan."
                 )
+
             elif overall_achievement >= 80:
                 st.info(
                     f"Overall achievement is {overall_achievement:.1f}%, "
                     "indicating generally good progress, with remaining "
                     "gaps requiring monitoring."
                 )
+
             elif overall_achievement >= 60:
                 st.warning(
                     f"Overall achievement is {overall_achievement:.1f}%, "
                     "indicating moderate performance and a need for "
                     "targeted improvement."
                 )
+
             else:
                 st.error(
                     f"Overall achievement is {overall_achievement:.1f}%. "
@@ -1642,7 +2171,9 @@ if plan_long is not None:
                     "requires priority management attention."
                 )
 
-            # Woreda ranking.
+            # ------------------------------------------------
+            # WOREDA ACHIEVEMENT RANKING
+            # ------------------------------------------------
             st.subheader("🏘️ Woreda Achievement Ranking")
 
             woreda_pa = aggregate_plan_actual_by_woreda(
@@ -1653,12 +2184,15 @@ if plan_long is not None:
                 woreda_pa.sort_values(
                     "Achievement %",
                     ascending=True,
+                    na_position="first",
                 ),
                 use_container_width=True,
                 height=400,
             )
 
-            # Indicator ranking.
+            # ------------------------------------------------
+            # INDICATOR ACHIEVEMENT RANKING
+            # ------------------------------------------------
             st.subheader("📋 Indicator Achievement Ranking")
 
             indicator_pa = aggregate_plan_actual_by_indicator(
@@ -1669,12 +2203,15 @@ if plan_long is not None:
                 indicator_pa.sort_values(
                     "Achievement %",
                     ascending=True,
+                    na_position="first",
                 ),
                 use_container_width=True,
                 height=450,
             )
 
-            # Critical gaps.
+            # ------------------------------------------------
+            # CRITICAL GAPS
+            # ------------------------------------------------
             st.subheader("🚨 Critical Gaps")
 
             critical = pa_selected[
@@ -1707,26 +2244,32 @@ if plan_long is not None:
             ]
 
             if not critical.empty:
+                critical_display = critical[
+                    [
+                        c for c in critical_cols
+                        if c in critical.columns
+                    ]
+                ].sort_values(
+                    ["Priority", "Achievement %"],
+                    ascending=[True, True],
+                    na_position="first",
+                )
+
                 st.dataframe(
-                    critical[
-                        [
-                            c for c in critical_cols
-                            if c in critical.columns
-                        ]
-                    ].sort_values(
-                        ["Priority", "Achievement %"],
-                        ascending=[True, True],
-                    ),
+                    critical_display,
                     use_container_width=True,
                     height=450,
                 )
+
             else:
                 st.success(
                     "No critical Plan-vs-Actual gaps were detected "
                     "in the selected data."
                 )
 
-            # Visualization.
+            # ------------------------------------------------
+            # PLAN VS ACTUAL VISUALIZATION
+            # ------------------------------------------------
             st.subheader("📈 Plan vs Actual Visualization")
 
             pa_chart_options = [
@@ -1758,7 +2301,11 @@ if plan_long is not None:
                     barmode="group",
                     title="Plan vs Actual by Woreda",
                 )
-                st.plotly_chart(fig, use_container_width=True)
+
+                st.plotly_chart(
+                    fig,
+                    use_container_width=True,
+                )
 
             elif pa_chart.startswith("📋"):
                 chart_df = indicator_pa.melt(
@@ -1776,10 +2323,20 @@ if plan_long is not None:
                     barmode="group",
                     title="Plan vs Actual by Indicator",
                 )
-                fig.update_layout(xaxis_tickangle=-45)
-                st.plotly_chart(fig, use_container_width=True)
 
-            elif pa_chart.startswith("🎯") and "Woreda" in pa_chart:
+                fig.update_layout(
+                    xaxis_tickangle=-45
+                )
+
+                st.plotly_chart(
+                    fig,
+                    use_container_width=True,
+                )
+
+            elif (
+                pa_chart.startswith("🎯")
+                and "Woreda" in pa_chart
+            ):
                 chart_df = woreda_pa.dropna(
                     subset=["Achievement %"]
                 ).sort_values("Achievement %")
@@ -1791,12 +2348,17 @@ if plan_long is not None:
                     orientation="h",
                     title="Achievement % by Woreda",
                 )
+
                 fig.add_vline(
                     x=95,
                     line_dash="dash",
                     annotation_text="95% target",
                 )
-                st.plotly_chart(fig, use_container_width=True)
+
+                st.plotly_chart(
+                    fig,
+                    use_container_width=True,
+                )
 
             else:
                 chart_df = indicator_pa.dropna(
@@ -1810,19 +2372,27 @@ if plan_long is not None:
                     orientation="h",
                     title="Achievement % by Indicator",
                 )
+
                 fig.add_vline(
                     x=95,
                     line_dash="dash",
                     annotation_text="95% target",
                 )
-                st.plotly_chart(fig, use_container_width=True)
+
+                st.plotly_chart(
+                    fig,
+                    use_container_width=True,
+                )
 
             st.caption(
-                "Plan values shown as **Plan** are the selected-period expected plan. "
-                "Annual Plan is the official annual Woreda target from the uploaded workbook."
+                "Plan values shown as **Plan** are the selected-period "
+                "expected plan. Annual Plan is the official annual "
+                "Woreda target from the uploaded workbook."
             )
 
-            # Matching quality.
+            # ------------------------------------------------
+            # INDICATOR MATCHING QUALITY
+            # ------------------------------------------------
             st.subheader("🔗 Indicator Matching Quality")
 
             if indicator_match_df is not None:
@@ -1853,8 +2423,12 @@ if plan_long is not None:
                         "using the results for formal reporting."
                     )
 
-            # Detailed data.
-            with st.expander("🔍 View detailed Plan-vs-Actual records"):
+            # ------------------------------------------------
+            # DETAILED PLAN VS ACTUAL RECORDS
+            # ------------------------------------------------
+            with st.expander(
+                "🔍 View detailed Plan-vs-Actual records"
+            ):
                 detail_cols = [
                     "Actual Indicator",
                     "Plan Indicator",
@@ -1878,6 +2452,7 @@ if plan_long is not None:
                     height=500,
                 )
 
+
 # ============================================================
 # FOOTER
 # ============================================================
@@ -1887,12 +2462,13 @@ st.markdown("---")
 if plan_long is not None:
     st.caption(
         "🏥 Public Health Intelligence Platform | "
-        "DHIS-2 + Data Analytics + AI Engineering | Version 0.7.1 | "
+        "DHIS-2 + Data Analytics + AI Engineering | Version 0.8.1 | "
         "Performance + Plan-vs-Actual Intelligence"
     )
+
 else:
     st.caption(
         "🏥 Public Health Intelligence Platform | "
-        "DHIS-2 + Data Analytics + AI Engineering | Version 0.7.1 | "
+        "DHIS-2 + Data Analytics + AI Engineering | Version 0.8.1 | "
         "Performance-only mode"
     )
